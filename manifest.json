@@ -1,0 +1,28 @@
+{
+  "schemaVersion": 1,
+  "id": "ssobhani.openrouter-usage",
+  "name": "OpenRouter Usage",
+  "version": "1.0.0",
+  "author": "ssobhani",
+  "license": "MIT",
+  "description": "OpenRouter credits, daily and per-model spend for pi/omp sessions in a native Omarchy bar panel.",
+  "kinds": ["bar-widget"],
+  "activation": "on-demand",
+  "entryPoints": {
+    "barWidget": "Panel.qml"
+  },
+  "barWidget": {
+    "displayName": "OpenRouter Usage",
+    "description": "One bar icon and one panel: live prepaid balance, spend by day, and spend by model — rated in dollars, with token counts in the tooltips.",
+    "category": "AI",
+    "aliases": ["openrouter", "openrouter-usage"],
+    "allowMultiple": false,
+    "defaultSection": "right",
+    "defaults": {
+      "refreshIntervalSec": 300
+    },
+    "schema": [
+      { "key": "refreshIntervalSec", "type": "integer", "label": "Refresh interval (seconds)", "min": 60, "max": 3600, "step": 60, "defaultValue": 300 }
+    ]
+  }
+}

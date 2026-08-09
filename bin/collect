@@ -1,0 +1,430 @@
+#!/usr/bin/python3
+# omarchy:summary=Print the OpenRouter usage record as JSON
+# omarchy:args=[--force] [--limits-only]
+# omarchy:hidden=true
+"""Collect OpenRouter usage into one display-ready JSON record.
+
+Everything the agents panel shows for OpenRouter comes from this one
+command: local session stats from pi/omp sessions that ran on the
+OpenRouter provider, and the authoritative credit balance and key usage
+from OpenRouter's REST API. The panel itself only ever reads the JSON
+this prints; it never talks to disk formats or endpoints.
+
+The API key comes from OPENROUTER_API_KEY or from
+~/.config/omarchy/agents/openrouter.json ({"apiKey": "sk-or-..."}), so
+timers without a login shell environment can still probe the account.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import fcntl
+import json
+import os
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+AGENT_ID = "openrouter"
+AGENT_NAME = "OpenRouter"
+AUTH_HELP = "Set OPENROUTER_API_KEY or add apiKey to ~/.config/omarchy/agents/openrouter.json."
+API_BASE_URL = "https://openrouter.ai/api/v1"
+PROBE_MIN_INTERVAL_SECONDS = 15
+
+
+def cache_root() -> Path:
+  root = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "omarchy" / "agent-usage"
+  root.mkdir(parents=True, exist_ok=True)
+  return root
+
+
+def config_path() -> Path:
+  config_home = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config"))
+  return config_home / "omarchy" / "agents" / "openrouter.json"
+
+
+def date_string(value: dt.date) -> str:
+  return value.strftime("%Y-%m-%d")
+
+
+def recent_date_strings() -> list[str]:
+  today = dt.datetime.now().date()
+  return [date_string(today - dt.timedelta(days=offset)) for offset in range(6, -1, -1)]
+
+
+def local_date_string() -> str:
+  return date_string(dt.datetime.now().date())
+
+
+def local_date_from_timestamp(value: Any) -> str:
+  if value is None:
+    return local_date_string()
+
+  if isinstance(value, (int, float)):
+    try:
+      seconds = float(value) / 1000.0 if float(value) > 10_000_000_000 else float(value)
+      return date_string(dt.datetime.fromtimestamp(seconds).date())
+    except Exception:
+      return local_date_string()
+
+  raw = str(value).strip()
+  if not raw:
+    return local_date_string()
+  try:
+    parsed = dt.datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    return date_string(parsed.astimezone().date())
+  except Exception:
+    return raw[:10] if len(raw) >= 10 else local_date_string()
+
+
+def usage_token(usage: dict[str, Any], *keys: str) -> int:
+  for key in keys:
+    if key in usage:
+      return number(usage.get(key))
+  return 0
+
+
+def number(value: Any) -> int:
+  try:
+    return max(0, round(float(value or 0)))
+  except (TypeError, ValueError):
+    return 0
+
+
+def money(value: Any) -> float:
+  try:
+    return max(0.0, float(value or 0))
+  except (TypeError, ValueError):
+    return 0.0
+
+
+def empty_bucket() -> dict[str, Any]:
+  return {
+    "inputTokens": 0,
+    "outputTokens": 0,
+    "cacheReadInputTokens": 0,
+    "cacheCreationInputTokens": 0,
+    # pi rates every message at the provider's price sheet; carrying the
+    # dollars beside the tokens lets the panel chart spend instead of
+    # volume. Collectors without rated costs simply omit the field.
+    "cost": 0.0,
+  }
+
+
+def read_fresh_json(path: Path, max_age_seconds: float) -> dict[str, Any] | None:
+  try:
+    if time.time() - path.stat().st_mtime > max_age_seconds:
+      return None
+    data = json.loads(path.read_text(encoding="utf-8"))
+    return data if isinstance(data, dict) else None
+  except Exception:
+    return None
+
+
+def write_json(path: Path, payload: dict[str, Any]) -> None:
+  tmp = path.with_name(path.name + ".tmp")
+  tmp.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
+  tmp.replace(path)
+
+
+# ---------------------------------------------------------------- sessions
+#
+# pi and omp record per-message provider, model, token usage, and rated
+# cost in their session transcripts. Only messages whose provider is
+# OpenRouter count here; the same sessions may also feed other collectors
+# (the Claude collector claims the anthropic-provider messages), so the
+# split keeps every token attributed exactly once.
+
+
+def scan_pi_usage(max_age_seconds: float) -> dict[str, Any]:
+  roots = [
+    Path.home() / ".pi" / "agent" / "sessions",
+    Path.home() / ".omp" / "agent" / "sessions",
+  ]
+  cache_file = cache_root() / "openrouter-pi-sessions.json"
+  cached = read_fresh_json(cache_file, max_age_seconds)
+  if cached is not None and isinstance(cached.get("stats"), dict):
+    return cached["stats"]
+
+  today = local_date_string()
+  recent_dates = recent_date_strings()
+  recent = {day: {"date": day, "messageCount": 0, "cost": 0.0} for day in recent_dates}
+  sessions: set[str] = set()
+  active_days: set[str] = set()
+  today_sessions: set[str] = set()
+  today_tokens: dict[str, int] = {}
+  usage_by_model: dict[str, dict[str, int]] = {}
+  seen: set[str] = set()
+  prompts = 0
+  today_prompt_count = 0
+  today_token_total = 0
+  today_cost = 0.0
+
+  for root in roots:
+    files = root.rglob("*.jsonl") if root.is_dir() else []
+    for path in files:
+      try:
+        with path.open("r", encoding="utf-8", errors="replace") as handle:
+          for line_number, line in enumerate(handle, 1):
+            if '"usage"' not in line or '"assistant"' not in line:
+              continue
+            try:
+              entry = json.loads(line)
+              message = entry.get("message") if isinstance(entry.get("message"), dict) else {}
+              if entry.get("type") != "message" or message.get("role") != "assistant":
+                continue
+              if str(message.get("provider") or "") != "openrouter":
+                continue
+              unique_key = f"{path}:{entry.get('id') or line_number}"
+              if unique_key in seen:
+                continue
+              seen.add(unique_key)
+              usage = message.get("usage") or {}
+              input_tokens = usage_token(usage, "input", "inputTokens")
+              output_tokens = usage_token(usage, "output", "outputTokens")
+              cache_read = usage_token(usage, "cacheRead", "cache_read_input_tokens")
+              cache_write = usage_token(usage, "cacheWrite", "cache_creation_input_tokens")
+              total = input_tokens + output_tokens + cache_read + cache_write
+              if total <= 0:
+                total = number(usage.get("totalTokens"))
+                input_tokens = total
+              if total <= 0:
+                continue
+              model = str(message.get("model") or "openrouter")
+              day = local_date_from_timestamp(entry.get("timestamp") or message.get("timestamp"))
+              cost = money((usage.get("cost") or {}).get("total") if isinstance(usage.get("cost"), dict) else usage.get("cost"))
+            except Exception:
+              continue
+
+            session_key = str(path)
+            sessions.add(session_key)
+            active_days.add(day)
+            prompts += 1
+            bucket = usage_by_model.setdefault(model, empty_bucket())
+            bucket["inputTokens"] += input_tokens
+            bucket["outputTokens"] += output_tokens
+            bucket["cacheReadInputTokens"] += cache_read
+            bucket["cacheCreationInputTokens"] += cache_write
+            bucket["cost"] = round(bucket["cost"] + cost, 6)
+            if day in recent:
+              recent[day]["messageCount"] += total
+              recent[day]["cost"] = round(recent[day]["cost"] + cost, 6)
+            if day == today:
+              today_prompt_count += 1
+              today_sessions.add(session_key)
+              today_token_total += total
+              today_tokens[model] = today_tokens.get(model, 0) + total
+              today_cost += cost
+      except OSError:
+        continue
+
+  stats = {
+    "hasCostStats": True,
+    "todayPrompts": today_prompt_count,
+    "todaySessions": len(today_sessions),
+    "todayTotalTokens": today_token_total,
+    "todayTokensByModel": today_tokens,
+    "recentDays": [recent[day] for day in recent_dates],
+    "modelUsage": usage_by_model,
+    "totalPrompts": prompts,
+    "totalSessions": len(sessions),
+    "activeDays": len(active_days),
+    "activeDates": sorted(active_days),
+    "todayLocalCost": round(today_cost, 6),
+  }
+  write_json(cache_file, {"stats": stats})
+  return stats
+
+
+def cached_scan(max_age_seconds: float) -> dict[str, Any]:
+  lock_file = cache_root() / "openrouter-pi-sessions.lock"
+  with lock_file.open("a+") as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    return scan_pi_usage(max_age_seconds)
+
+
+# ------------------------------------------------------------------- limits
+#
+# OpenRouter is prepaid, so the account has a balance rather than a plan
+# quota: /credits reports lifetime purchases and rated usage, and /key
+# reports this key's daily, weekly, and monthly spend plus any per-key
+# limit. A per-key limit becomes a percent bar; without one the spend
+# figures travel in usageStatusText and the balance block carries the
+# remaining credit.
+
+
+def read_config() -> dict[str, Any]:
+  try:
+    parsed = json.loads(config_path().read_text(encoding="utf-8"))
+    return parsed if isinstance(parsed, dict) else {}
+  except (OSError, json.JSONDecodeError):
+    return {}
+
+
+def api_key() -> str:
+  key = str(os.environ.get("OPENROUTER_API_KEY", "")).strip()
+  if key:
+    return key
+  return str(read_config().get("apiKey") or "").strip()
+
+
+def api_request(path: str, key: str) -> dict[str, Any]:
+  request = urllib.request.Request(
+    API_BASE_URL + path,
+    headers={"Authorization": "Bearer " + key, "Accept": "application/json"},
+  )
+  with urllib.request.urlopen(request, timeout=10) as response:
+    payload = json.loads(response.read().decode("utf-8", errors="replace"))
+  data = payload.get("data") if isinstance(payload, dict) else None
+  return data if isinstance(data, dict) else {}
+
+
+def probe_account(key: str) -> dict[str, Any]:
+  try:
+    credits = api_request("/credits", key)
+    key_info = api_request("/key", key)
+  except urllib.error.HTTPError as error:
+    if error.code in (401, 403):
+      return {"ok": False, "helpText": "OpenRouter rejected the API key. " + AUTH_HELP}
+    return {"ok": False, "helpText": f"OpenRouter's API returned status {error.code}. Local pi stats are still shown."}
+  except Exception:
+    # A transport failure reached no server at all — no route, no DNS. Any
+    # real answer, including an error status, is a server we should stop
+    # pestering; this is not.
+    return {
+      "ok": False,
+      "transport": True,
+      "helpText": "Couldn't reach OpenRouter. Retrying shortly. Local pi stats are still shown.",
+    }
+
+  # /credits reports lifetime purchases and lifetime usage. Presenting those
+  # as the panel's funded/spent gauge is misleading on a top-up account: the
+  # remaining sliver of a years-long total reads as a permanent low-balance
+  # alarm. Only the live remainder is a truth worth charting; a gauge needs
+  # a user-declared budget (fundedAmount in openrouter.json, same contract
+  # as the fireworks collector) to make the drained fraction meaningful.
+  lifetime_funded = money(credits.get("total_credits"))
+  lifetime_spent = money(credits.get("total_usage"))
+  remaining = max(0.0, lifetime_funded - lifetime_spent)
+  budget = money(read_config().get("fundedAmount"))
+  result: dict[str, Any] = {
+    "ok": True,
+    "balance": {
+      "remaining": round(remaining, 6),
+      "funded": round(budget, 2) if budget > 0 else 0,
+      "spent": round(max(0.0, budget - remaining), 6) if budget > 0 else 0,
+      "currency": "USD",
+      "estimated": False,
+    },
+    "limits": [],
+    "tierLabel": "Free tier" if key_info.get("is_free_tier") else "Prepaid",
+  }
+
+  # Only an explicit per-key limit yields a meaningful percent bar; an
+  # unlimited key gets its spend narrated instead of charted.
+  limit = key_info.get("limit")
+  if isinstance(limit, (int, float)) and limit > 0:
+    used = money(key_info.get("usage")) if key_info.get("limit_remaining") is None else money(limit) - money(key_info.get("limit_remaining"))
+    result["limits"].append({
+      "label": "Key limit",
+      "percent": min(1.0, max(0.0, used / float(limit))),
+      "resetsAt": "",
+    })
+
+  # usageStatusText is the panel's error channel: any non-empty value
+  # renders as an urgent card with authHelpText as the remedy. A healthy
+  # probe must leave it empty; the balance block already tells the story.
+  result["usageStatusText"] = ""
+  result["authHelpText"] = ""
+  return result
+
+
+def collect_account(force: bool) -> dict[str, Any]:
+  result: dict[str, Any] = {"limits": [], "usageStatusText": "", "authHelpText": "", "tierLabel": ""}
+
+  key = api_key()
+  if key == "":
+    result["usageStatusText"] = "Waiting for auth"
+    result["authHelpText"] = AUTH_HELP
+    return result
+
+  # A panel that is opened and shut repeatedly must not turn into a request
+  # per flick, so recent probe results are reused for a short window — and
+  # kept as the answer of record when a later probe fails.
+  probe_cache = cache_root() / "openrouter-account.json"
+  cached = read_fresh_json(probe_cache, float("inf")) or {}
+  fetched_at = number(cached.get("fetchedAtMs")) / 1000
+  min_interval = 0 if force else PROBE_MIN_INTERVAL_SECONDS
+  if cached.get("account") and time.time() - fetched_at < max(min_interval, PROBE_MIN_INTERVAL_SECONDS):
+    result.update(cached["account"])
+    return result
+
+  probe = probe_account(key)
+  if probe["ok"]:
+    account = {
+      "balance": probe["balance"],
+      "limits": probe["limits"],
+      "tierLabel": probe["tierLabel"],
+      "usageStatusText": "",
+    }
+    result.update(account)
+    write_json(probe_cache, {"fetchedAtMs": round(time.time() * 1000), "account": account})
+    return result
+
+  # The first probe after login often fires before DHCP has handed out a
+  # route. Ask the shell to try again sooner than its regular interval.
+  if probe.get("transport"):
+    result["retryAdvised"] = True
+  if cached.get("account"):
+    result.update(cached["account"])
+  else:
+    result["usageStatusText"] = "OpenRouter account unavailable"
+    result["authHelpText"] = probe["helpText"]
+  return result
+
+
+# -------------------------------------------------------------------- record
+
+
+def main() -> int:
+  parser = argparse.ArgumentParser()
+  parser.add_argument("--force", action="store_true", help="rescan sessions and re-probe the account, ignoring caches")
+  parser.add_argument("--limits-only", action="store_true", help="reuse any recent session scan; only the account probe must be fresh")
+  parser.add_argument("--cache-seconds", type=float, default=20)
+  args = parser.parse_args()
+
+  scan_age = 0 if args.force else (900 if args.limits_only else args.cache_seconds)
+  stats = cached_scan(scan_age)
+  account = collect_account(args.force)
+
+  record = {
+    "schemaVersion": 1,
+    "id": AGENT_ID,
+    "name": AGENT_NAME,
+    "updatedAt": dt.datetime.now(dt.timezone.utc).isoformat(),
+    "ready": number(stats.get("totalPrompts")) > 0 or bool(account.get("balance")),
+    "hasLocalStats": True,
+    # The balance and spend figures are account-global, not machine-local:
+    # every synced device reports the same truth, so aggregation must not
+    # sum them. Session stats are local, hence hasLocalStats above.
+    "scope": "account",
+    "tierLabel": account.get("tierLabel") or "",
+    "usageStatusText": account.get("usageStatusText") or "",
+    "authHelpText": account.get("authHelpText") or "",
+    "limits": account.get("limits") or [],
+  }
+  if account.get("balance"):
+    record["balance"] = account["balance"]
+  if account.get("retryAdvised"):
+    record["retryAdvised"] = True
+  record.update(stats)
+  print(json.dumps(record, separators=(",", ":"), sort_keys=True))
+  return 0
+
+
+if __name__ == "__main__":
+  raise SystemExit(main())
