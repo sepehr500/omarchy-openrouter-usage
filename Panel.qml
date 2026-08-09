@@ -142,6 +142,13 @@ Panel {
       + " · cache write " + usage.formatTokenCount(row.cacheWrite)
   }
 
+  // OpenRouter's brand palette pairs chartreuse with dark surfaces and
+  // purple with light ones; pick the twin that reads on this theme's popup.
+  function logoSource() {
+    var lum = 0.2126 * surface.r + 0.7152 * surface.g + 0.0722 * surface.b
+    return Qt.resolvedUrl(lum > 0.5 ? "assets/openrouter-light.svg" : "assets/openrouter.svg")
+  }
+
   function footerText() {
     if (!record || !record.updatedAt) return ""
     var updated = new Date(String(record.updatedAt))
@@ -259,7 +266,7 @@ Panel {
                 Image {
                   id: heroMarkImage
                   anchors.fill: parent
-                  source: Qt.resolvedUrl("assets/openrouter.svg")
+                  source: root.logoSource()
                   sourceSize.width: Style.font.display * 2
                   sourceSize.height: Style.font.display * 2
                   fillMode: Image.PreserveAspectFit
