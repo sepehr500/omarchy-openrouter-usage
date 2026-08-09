@@ -1,5 +1,6 @@
 import QtQuick
 import QtQuick.Controls
+import QtQuick.Effects
 import Quickshell
 import Quickshell.Io
 import qs.Commons
@@ -217,13 +218,25 @@ Panel {
           sourceSize.width: width * 2
           sourceSize.height: height * 2
           fillMode: Image.PreserveAspectFit
+          visible: false
+          layer.enabled: true
+        }
+
+        // Treat the brand mark like the shell's symbolic icons: use the bar's
+        // foreground color, reserving the urgent color for a low balance.
+        MultiEffect {
+          anchors.fill: barMark
+          source: barMark
+          visible: barMark.status === Image.Ready
+          colorization: 1.0
+          colorizationColor: root.balanceAlarming ? root.urgent : root.barForeground
         }
 
         Text {
           anchors.centerIn: parent
           visible: barMark.status !== Image.Ready
           text: button.text
-          color: root.balanceAlarming ? root.urgent : (root.bar ? root.bar.foreground : Color.foreground)
+          color: root.balanceAlarming ? root.urgent : root.barForeground
           font.family: root.fontFamily
           font.pixelSize: Style.bar.iconFont
         }
