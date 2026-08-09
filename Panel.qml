@@ -201,8 +201,34 @@ Panel {
     id: button
     anchors.fill: parent
     bar: root.bar
+    // Fallback glyph when the SVG cannot load; also the hero's placeholder.
     text: "󱂇"
     active: root.balanceAlarming
+    iconComponent: Component {
+      Item {
+        Image {
+          id: barMark
+          anchors.centerIn: parent
+          // The OR glyph is wider than tall; fitting the optical canvas
+          // height leaves it visually balanced next to the font glyphs.
+          width: parent.width
+          height: parent.height
+          source: root.logoSource()
+          sourceSize.width: width * 2
+          sourceSize.height: height * 2
+          fillMode: Image.PreserveAspectFit
+        }
+
+        Text {
+          anchors.centerIn: parent
+          visible: barMark.status !== Image.Ready
+          text: button.text
+          color: root.balanceAlarming ? root.urgent : (root.bar ? root.bar.foreground : Color.foreground)
+          font.family: root.fontFamily
+          font.pixelSize: Style.bar.iconFont
+        }
+      }
+    }
     onPressed: function(buttonCode) {
       if (buttonCode === Qt.RightButton) root.refreshNow()
       else root.toggle()
