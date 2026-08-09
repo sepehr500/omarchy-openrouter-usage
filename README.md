@@ -79,8 +79,10 @@ working exactly as before, side by side.
 
 ## Credits
 
-OpenRouter logo from [selfh.st/icons](https://selfh.st/icons/) (CC BY 4.0);
-OpenRouter is a trademark of its owner — this project is not affiliated.
+OpenRouter "OR" glyph from OpenRouter's official brand assets
+(openrouter.ai/brand/v2, 2026 rebrand) — chartreuse on dark surfaces,
+purple on light, per their brand palette. OpenRouter is a trademark of
+its owner; this project is not affiliated.
 
 ## License
 
