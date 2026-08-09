@@ -77,6 +77,11 @@ This widget is fully standalone — it does not replace or modify the built-in
 `omarchy.agents` widget. Claude Code / Codex / Fireworks tracking keeps
 working exactly as before, side by side.
 
+## Credits
+
+OpenRouter logo from [selfh.st/icons](https://selfh.st/icons/) (CC BY 4.0);
+OpenRouter is a trademark of its owner — this project is not affiliated.
+
 ## License
 
 MIT
