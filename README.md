@@ -59,6 +59,17 @@ Right-click the widget icon to refresh. In the bar settings UI:
 |---|---|---|
 | `refreshIntervalSec` | 300 | How often the collector re-scans sessions and re-probes the account |
 
+## Remove
+
+```bash
+omarchy plugin remove ssobhani.openrouter-usage
+```
+
+This restores the bar to its previous state. Optionally delete the key/config
+file (`~/.config/omarchy/agents/openrouter.json`) and the collector's cache
+(`~/.cache/omarchy/agent-usage/openrouter-*.json`); the plugin never touches
+any other configuration.
+
 ## How it works
 
 - `bin/collect` (Python, stdlib only) prints one display-ready JSON record:
