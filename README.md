@@ -6,6 +6,8 @@ Live OpenRouter credits and spend in the Omarchy (Quattro / 4.x) bar:
 - **Spend by day** — the last 7 days of rated cost from your local pi / omp sessions
 - **Spend by model** — lifetime dollars per model, token counts in the tooltips
 
+![The OpenRouter usage panel](assets/screenshot.png)
+
 Everything is charted in **dollars**, not tokens — because on a pay-per-token
 router, 3.4B tokens of a cheap model and 800M tokens of an expensive one are
 not the same thing.
