@@ -22,7 +22,7 @@ not the same thing.
 ## Install
 
 ```bash
-omarchy plugin add https://github.com/ssobhani/omarchy-openrouter-usage.git --enable
+omarchy plugin add https://github.com/sepehr500/omarchy-openrouter-usage.git --enable
 ```
 
 Then provide your API key. Either export `OPENROUTER_API_KEY` in your session
@@ -62,7 +62,7 @@ Right-click the widget icon to refresh. In the bar settings UI:
 ## Remove
 
 ```bash
-omarchy plugin remove ssobhani.openrouter-usage
+omarchy plugin remove sepehr500.openrouter-usage
 ```
 
 This restores the bar to its previous state. Optionally delete the key/config
