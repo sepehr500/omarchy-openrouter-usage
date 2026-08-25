@@ -25,6 +25,11 @@ Panel {
   readonly property var balance: record ? (record.balance || null) : null
   readonly property var days: record ? (record.recentDays || []) : []
   readonly property var models: modelRows(record)
+  readonly property var activity: record ? (record.activity || null) : null
+  readonly property var topApps: activity && activity.topApps ? activity.topApps : []
+  readonly property var topKeys: activity && activity.topKeys ? activity.topKeys : []
+
+  property bool detailsExpanded: false
 
   // A budget gauge only exists when the collector was told the top-up size
   // (fundedAmount in ~/.config/omarchy/agents/openrouter.json); without it
@@ -158,6 +163,43 @@ Panel {
     return minutes === 0 ? "Updated just now" : "Updated " + minutes + " min ago"
   }
 
+  function periodLabel(period) {
+    if (period === "7d") return "7D"
+    if (period === "3mo") return "3MO"
+    return "1MO"
+  }
+
+  function activityHint() {
+    if (!activity) return ""
+    if (activity.source === "local")
+      return "Local last 7 days · add managementKey to ~/.config/omarchy/agents/openrouter.json for Top Apps and Keys."
+    if (activity.needsManagementKey)
+      return "Add managementKey to ~/.config/omarchy/agents/openrouter.json for Top Apps and Keys."
+    return ""
+  }
+
+  function formatActivityTokens(n) {
+    return usage.formatTokenCount(n)
+  }
+
+  function formatRequests(n) {
+    var count = Number(n || 0)
+    if (!(count >= 0)) count = 0
+    if (count >= 1000) return usage.formatTokenCount(count)
+    return String(Math.round(count))
+  }
+
+  function formatCacheHit(n) {
+    var rate = Number(n || 0)
+    if (!(rate >= 0)) rate = 0
+    if (rate > 1) rate = rate / 100
+    return (rate * 100).toFixed(1) + "%"
+  }
+
+  function toggleDetails() {
+    detailsExpanded = !detailsExpanded
+  }
+
   // ------------------------------------------------------------------ shell
 
   // Invisible until the collector has produced something worth reading, so
@@ -168,6 +210,7 @@ Panel {
 
   onOpenedChanged: if (opened) {
     cursorActive = false
+    detailsExpanded = false
     nowMs = Date.now()
     if (panelFlick) panelFlick.contentY = 0
     usage.refreshLimits()
@@ -256,7 +299,9 @@ Panel {
     open: root.opened
     focusTarget: keyCatcher
     contentWidth: panel.fittedContentWidth(Style.space(380))
-    contentHeight: panel.fittedContentHeight(column.implicitHeight, Style.space(560))
+    // Collapsed must be taller than the original 560 dashboard so the
+    // Details header stays on screen instead of sitting under the fold.
+    contentHeight: panel.fittedContentHeight(column.implicitHeight, Style.space(root.detailsExpanded ? 900 : 640))
 
     PanelKeyCatcher {
       id: keyCatcher
@@ -270,7 +315,10 @@ Panel {
       onActivateRequested: root.refreshNow()
       onCloseRequested: root.close()
       onTabRequested: function(direction) { root.switchPanel(direction) }
-      onTextKey: function(t) { if (t === "r" || t === "R") root.refreshNow() }
+      onTextKey: function(t) {
+        if (t === "r" || t === "R") root.refreshNow()
+        if (t === "d" || t === "D") root.toggleDetails()
+      }
 
       Flickable {
         id: panelFlick
@@ -481,6 +529,191 @@ Panel {
             }
           }
 
+          // ---------- Details (activity cards + top apps/keys) ----------
+          PanelSeparator {
+            visible: detailsSection.visible
+            foreground: root.foreground
+          }
+
+          Column {
+            id: detailsSection
+            visible: !!root.record
+            width: parent.width
+            spacing: Style.space(10)
+
+            Item {
+              width: parent.width
+              implicitHeight: Math.max(detailsHdr.implicitHeight, detailsToggle.height)
+
+              PanelSectionHeader {
+                id: detailsHdr
+                anchors.left: parent.left
+                anchors.right: detailsPeriodBtn.left
+                anchors.rightMargin: Style.space(8)
+                anchors.verticalCenter: parent.verticalCenter
+                text: "DETAILS"
+                foreground: root.foreground
+                fontFamily: root.fontFamily
+              }
+
+              Rectangle {
+                id: detailsPeriodBtn
+                anchors.right: detailsToggle.left
+                anchors.rightMargin: root.detailsExpanded ? Style.space(8) : 0
+                anchors.verticalCenter: parent.verticalCenter
+                width: root.detailsExpanded ? detailsPeriodLabel.implicitWidth + Style.space(16) : 0
+                height: Style.space(28)
+                visible: root.detailsExpanded
+                radius: Math.max(3, Style.cornerRadius - 3)
+                color: root.alpha(root.foreground, detailsPeriodMa.containsMouse ? 0.12 : 0.06)
+                border.width: 1
+                border.color: root.alpha(root.foreground, detailsPeriodMa.containsMouse ? 0.5 : 0.35)
+
+                Text {
+                  id: detailsPeriodLabel
+                  anchors.centerIn: parent
+                  text: root.periodLabel(usage.detailsPeriod) + " ▾"
+                  color: root.foreground
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.caption
+                  font.bold: true
+                  font.letterSpacing: 1
+                }
+
+                MouseArea {
+                  id: detailsPeriodMa
+                  anchors.fill: parent
+                  hoverEnabled: true
+                  cursorShape: Qt.PointingHandCursor
+                  onClicked: usage.cyclePeriod()
+                }
+              }
+
+              Rectangle {
+                id: detailsToggle
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                width: Style.space(88)
+                height: Style.space(28)
+                radius: Math.max(3, Style.cornerRadius - 3)
+                color: root.alpha(root.foreground, detailsToggleMa.containsMouse ? 0.12 : 0.06)
+                border.width: 1
+                border.color: root.alpha(root.foreground, detailsToggleMa.containsMouse ? 0.5 : 0.35)
+
+                Text {
+                  anchors.centerIn: parent
+                  text: root.detailsExpanded ? "COLLAPSE" : "EXPAND"
+                  color: root.foreground
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.caption
+                  font.bold: true
+                  font.letterSpacing: 1
+                }
+
+                MouseArea {
+                  id: detailsToggleMa
+                  anchors.fill: parent
+                  hoverEnabled: true
+                  cursorShape: Qt.PointingHandCursor
+                  onClicked: root.toggleDetails()
+                }
+              }
+            }
+
+            Column {
+              visible: root.detailsExpanded
+              width: parent.width
+              spacing: Style.space(10)
+
+              Grid {
+                id: detailsGrid
+                width: parent.width
+                columns: 2
+                columnSpacing: Style.space(8)
+                rowSpacing: Style.space(8)
+
+                StatCard {
+                  width: (detailsGrid.width - detailsGrid.columnSpacing) / 2
+                  label: "Spend"
+                  value: root.activity ? root.formatCost(root.activity.spend) : "—"
+                }
+                StatCard {
+                  width: (detailsGrid.width - detailsGrid.columnSpacing) / 2
+                  label: "Requests"
+                  value: root.activity ? root.formatRequests(root.activity.requests) : "—"
+                }
+                StatCard {
+                  width: (detailsGrid.width - detailsGrid.columnSpacing) / 2
+                  label: "Tokens"
+                  value: root.activity ? root.formatActivityTokens(root.activity.tokens) : "—"
+                }
+                StatCard {
+                  width: (detailsGrid.width - detailsGrid.columnSpacing) / 2
+                  label: "Cache hit"
+                  value: root.activity ? root.formatCacheHit(root.activity.cacheHitRate) : "—"
+                }
+              }
+
+              Text {
+                visible: text !== ""
+                width: parent.width
+                text: root.activityHint()
+                color: root.dim
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.caption
+                wrapMode: Text.WordWrap
+              }
+
+              Column {
+                id: appsList
+                visible: root.topApps.length > 0
+                width: parent.width
+                spacing: Style.spacing.md
+
+                PanelSectionHeader {
+                  width: parent.width
+                  text: "TOP APPS"
+                  foreground: root.foreground
+                  fontFamily: root.fontFamily
+                }
+
+                Repeater {
+                  model: root.topApps
+
+                  RankedRow {
+                    required property var modelData
+                    width: appsList.width
+                    row: modelData
+                  }
+                }
+              }
+
+              Column {
+                id: keysList
+                visible: root.topKeys.length > 0
+                width: parent.width
+                spacing: Style.spacing.md
+
+                PanelSectionHeader {
+                  width: parent.width
+                  text: "TOP KEYS"
+                  foreground: root.foreground
+                  fontFamily: root.fontFamily
+                }
+
+                Repeater {
+                  model: root.topKeys
+
+                  RankedRow {
+                    required property var modelData
+                    width: keysList.width
+                    row: modelData
+                  }
+                }
+              }
+            }
+          }
+
           Text {
             visible: text !== ""
             width: parent.width
@@ -667,6 +900,78 @@ Panel {
       visible: modelHover.containsMouse
       text: root.modelTooltip(modelRow.row)
       fontFamily: root.fontFamily
+    }
+  }
+
+  component StatCard: Rectangle {
+    id: statCard
+    property string label: ""
+    property string value: ""
+
+    implicitHeight: statLabel.implicitHeight + statValue.implicitHeight + Style.space(16)
+    radius: Style.cornerRadius
+    color: root.alpha(root.foreground, 0.05)
+
+    Column {
+      anchors.left: parent.left
+      anchors.right: parent.right
+      anchors.verticalCenter: parent.verticalCenter
+      anchors.leftMargin: Style.space(10)
+      anchors.rightMargin: Style.space(10)
+      spacing: Style.space(2)
+
+      Text {
+        id: statLabel
+        width: parent.width
+        text: statCard.label
+        color: root.dim
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.caption
+        elide: Text.ElideRight
+      }
+
+      Text {
+        id: statValue
+        width: parent.width
+        text: statCard.value
+        color: root.foreground
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.body
+        font.bold: true
+        elide: Text.ElideRight
+      }
+    }
+  }
+
+  component RankedRow: Item {
+    id: rankedRow
+    property var row: null
+
+    implicitHeight: Math.max(rankedName.implicitHeight, rankedValue.implicitHeight) + Style.spacing.sm
+
+    Text {
+      id: rankedName
+      text: rankedRow.row ? String(rankedRow.row.name || "") : ""
+      color: root.foreground
+      font.family: root.fontFamily
+      font.pixelSize: Style.font.bodySmall
+      elide: Text.ElideRight
+      anchors.left: parent.left
+      anchors.right: rankedValue.left
+      anchors.rightMargin: Style.space(8)
+      anchors.verticalCenter: parent.verticalCenter
+    }
+
+    Text {
+      id: rankedValue
+      text: rankedRow.row ? root.formatActivityTokens(rankedRow.row.tokens) : ""
+      color: root.dim
+      font.family: root.fontFamily
+      font.pixelSize: Style.font.bodySmall
+      font.bold: true
+      horizontalAlignment: Text.AlignRight
+      anchors.right: parent.right
+      anchors.verticalCenter: parent.verticalCenter
     }
   }
 }

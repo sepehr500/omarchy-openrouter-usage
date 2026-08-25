@@ -5,6 +5,7 @@ Live OpenRouter credits and spend in the Omarchy (Quattro / 4.x) bar:
 - **Balance** — your current prepaid credit, straight from OpenRouter's API
 - **Spend by day** — the last 7 days of rated cost from your local pi / omp sessions
 - **Spend by model** — lifetime dollars per model, token counts in the tooltips
+- **Details** — collapsed by default; expand for spend, requests, token volume, cache hit rate, plus top apps and top keys
 
 ![The OpenRouter usage panel](assets/screenshot.png)
 
@@ -51,6 +52,23 @@ drain meter and the low-balance alarm, declare your top-up size:
 With `fundedAmount` set, the balance meter shows the remaining fraction of
 that budget and turns urgent below 10%.
 
+## Optional: Details from the Activity API
+
+Top Apps and Top Keys are account-wide OpenRouter Analytics, not local
+session files. That API rejects inference keys (403). Create a
+[management key](https://openrouter.ai/settings/management-keys) (read-only,
+cannot run models) and add it next to your existing key:
+
+```json
+{"apiKey": "sk-or-v1-...", "managementKey": "sk-or-v1-..."}
+```
+
+Or export `OPENROUTER_MANAGEMENT_KEY`. Without it, Details still shows the
+four cards from your last 7 days of local pi/omp sessions; the ranked lists
+stay hidden. Click **7D / 1MO / 3MO** in the Details header to change the
+window (default past 1 month). `d` toggles the section while the panel is
+focused.
+
 ## Settings
 
 Right-click the widget icon to refresh. In the bar settings UI:
@@ -75,10 +93,13 @@ any other configuration.
 - `bin/collect` (Python, stdlib only) prints one display-ready JSON record:
   it scans pi/omp session transcripts for messages whose `provider` is
   `openrouter`, sums pi's per-message rated `cost` next to the token counts,
-  and probes `GET /api/v1/credits` + `GET /api/v1/key` for the live balance.
+  probes `GET /api/v1/credits` + `GET /api/v1/key` for the live balance, and
+  (with a management key) `POST /api/v1/analytics/query` for the Details
+  cards and ranked lists.
 - `Main.qml` runs that command on a timer and parses stdout. No systemd
   units, no shared state files — the record never touches disk.
-- `Panel.qml` renders it: balance, spend by day, spend by model.
+- `Panel.qml` renders it: balance, spend by day, spend by model, and a
+  collapsible Details section.
 
 The collector follows the same conventions as Omarchy's built-in agent usage
 collectors (`--force`, `--limits-only`, cached probes with a 15s floor,
