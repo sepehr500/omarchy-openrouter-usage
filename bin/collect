@@ -1,6 +1,6 @@
 #!/usr/bin/python3
 # omarchy:summary=Print the OpenRouter usage record as JSON
-# omarchy:args=[--force] [--limits-only]
+# omarchy:args=[--force] [--limits-only] [--period 7d|1mo|3mo]
 # omarchy:hidden=true
 """Collect OpenRouter usage into one display-ready JSON record.
 
@@ -34,6 +34,9 @@ AGENT_NAME = "OpenRouter"
 AUTH_HELP = "Set OPENROUTER_API_KEY or add apiKey to ~/.config/omarchy/agents/openrouter.json."
 API_BASE_URL = "https://openrouter.ai/api/v1"
 PROBE_MIN_INTERVAL_SECONDS = 15
+ACTIVITY_CACHE_SECONDS = 300
+VALID_PERIODS = ("7d", "1mo", "3mo")
+PERIOD_DAYS = {"7d": 7, "1mo": 30, "3mo": 90}
 
 
 def cache_root() -> Path:
@@ -108,6 +111,16 @@ def money(value: Any) -> float:
     return 0.0
 
 
+def ratio(value: Any) -> float:
+  try:
+    n = float(value or 0)
+  except (TypeError, ValueError):
+    return 0.0
+  if n > 1.0:
+    n = n / 100.0
+  return max(0.0, min(1.0, n))
+
+
 def empty_bucket() -> dict[str, Any]:
   return {
     "inputTokens": 0,
@@ -165,7 +178,7 @@ def scan_pi_usage(max_age_seconds: float) -> dict[str, Any]:
 
   today = local_date_string()
   recent_dates = recent_date_strings()
-  recent = {day: {"date": day, "messageCount": 0, "cost": 0.0} for day in recent_dates}
+  recent = {day: {"date": day, "messageCount": 0, "prompts": 0, "cost": 0.0} for day in recent_dates}
   sessions: set[str] = set()
   active_days: set[str] = set()
   today_sessions: set[str] = set()
@@ -225,6 +238,7 @@ def scan_pi_usage(max_age_seconds: float) -> dict[str, Any]:
             bucket["cost"] = round(bucket["cost"] + cost, 6)
             if day in recent:
               recent[day]["messageCount"] += total
+              recent[day]["prompts"] += 1
               recent[day]["cost"] = round(recent[day]["cost"] + cost, 6)
             if day == today:
               today_prompt_count += 1
@@ -285,6 +299,13 @@ def api_key() -> str:
   return str(read_config().get("apiKey") or "").strip()
 
 
+def management_key() -> str:
+  key = str(os.environ.get("OPENROUTER_MANAGEMENT_KEY", "")).strip()
+  if key:
+    return key
+  return str(read_config().get("managementKey") or "").strip()
+
+
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
   # urllib's default handler re-sends every header — including
   # Authorization — to whatever host a redirect names. The OpenRouter API
@@ -297,10 +318,17 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 _opener = urllib.request.build_opener(_NoRedirect)
 
 
-def api_request(path: str, key: str) -> dict[str, Any]:
+def api_request(path: str, key: str, method: str = "GET", body: dict[str, Any] | None = None) -> dict[str, Any]:
+  headers = {"Authorization": "Bearer " + key, "Accept": "application/json"}
+  encoded: bytes | None = None
+  if body is not None:
+    encoded = json.dumps(body).encode("utf-8")
+    headers["Content-Type"] = "application/json"
   request = urllib.request.Request(
     API_BASE_URL + path,
-    headers={"Authorization": "Bearer " + key, "Accept": "application/json"},
+    data=encoded,
+    headers=headers,
+    method=method,
   )
   with _opener.open(request, timeout=10) as response:
     payload = json.loads(response.read().decode("utf-8", errors="replace"))
@@ -412,6 +440,157 @@ def collect_account(force: bool) -> dict[str, Any]:
   return result
 
 
+# ------------------------------------------------------------------ activity
+#
+# The Details section wants the same four cards as OpenRouter's Activity
+# overview, plus top apps and keys. Those ranked lists only exist on the
+# Analytics API, which rejects inference keys (403) and wants a management
+# key. Without one we still fill the cards from the local 7-day scan so
+# the section is never empty.
+
+
+def analytics_rows(result: dict[str, Any]) -> list[dict[str, Any]]:
+  rows = result.get("data")
+  if not isinstance(rows, list):
+    return []
+  return [row for row in rows if isinstance(row, dict)]
+
+
+def ranked_tokens(rows: list[dict[str, Any]], name_key: str, limit: int) -> list[dict[str, Any]]:
+  items: list[dict[str, Any]] = []
+  for row in rows:
+    raw = row.get(name_key)
+    if raw is None:
+      continue
+    label = str(raw).strip()
+    if label == "" or label.lower() in ("null", "none", "unset", "(unset)"):
+      continue
+    items.append({"name": label, "tokens": number(row.get("tokens_total"))})
+  items.sort(key=lambda item: item["tokens"], reverse=True)
+  return items[:limit]
+
+
+def period_time_range(period: str) -> dict[str, str]:
+  days = PERIOD_DAYS.get(period, 30)
+  end = dt.datetime.now(dt.timezone.utc)
+  start = end - dt.timedelta(days=days)
+  return {
+    "start": start.strftime("%Y-%m-%dT%H:%M:%SZ"),
+    "end": end.strftime("%Y-%m-%dT%H:%M:%SZ"),
+  }
+
+
+def local_activity(stats: dict[str, Any], period: str) -> dict[str, Any]:
+  recent = stats.get("recentDays") or []
+  spend = 0.0
+  requests = 0
+  tokens = 0
+  for day in recent:
+    if not isinstance(day, dict):
+      continue
+    spend += money(day.get("cost"))
+    requests += number(day.get("prompts"))
+    tokens += number(day.get("messageCount"))
+  cache_read = 0
+  input_tokens = 0
+  usage_by_model = stats.get("modelUsage") or {}
+  if isinstance(usage_by_model, dict):
+    for bucket in usage_by_model.values():
+      if not isinstance(bucket, dict):
+        continue
+      cache_read += number(bucket.get("cacheReadInputTokens"))
+      input_tokens += number(bucket.get("inputTokens"))
+  denom = cache_read + input_tokens
+  return {
+    "period": period,
+    "source": "local",
+    "spend": round(spend, 6),
+    "requests": requests,
+    "tokens": tokens,
+    "cacheHitRate": (cache_read / denom) if denom > 0 else 0.0,
+    "topApps": [],
+    "topKeys": [],
+    "needsManagementKey": True,
+  }
+
+
+def probe_activity(key: str, period: str) -> dict[str, Any]:
+  time_range = period_time_range(period)
+  try:
+    overview = api_request("/analytics/query", key, method="POST", body={
+      "metrics": ["total_usage", "request_count", "tokens_total", "cache_hit_rate"],
+      "time_range": time_range,
+    })
+    apps = api_request("/analytics/query", key, method="POST", body={
+      "metrics": ["tokens_total"],
+      "dimensions": ["app"],
+      "order_by": {"field": "tokens_total", "direction": "desc"},
+      "limit": 3,
+      "time_range": time_range,
+    })
+    keys = api_request("/analytics/query", key, method="POST", body={
+      "metrics": ["tokens_total"],
+      "dimensions": ["api_key_id"],
+      "order_by": {"field": "tokens_total", "direction": "desc"},
+      "limit": 3,
+      "time_range": time_range,
+    })
+  except urllib.error.HTTPError as error:
+    if error.code in (401, 403):
+      return {"ok": False, "needsManagementKey": True}
+    return {"ok": False, "helpText": f"OpenRouter analytics returned status {error.code}."}
+  except Exception:
+    return {"ok": False, "transport": True}
+
+  overview_rows = analytics_rows(overview)
+  meta = overview.get("metadata") if isinstance(overview.get("metadata"), dict) else {}
+  if meta.get("truncated"):
+    print("openrouter-usage: analytics overview truncated", file=sys.stderr)
+  row = overview_rows[0] if overview_rows else {}
+  return {
+    "ok": True,
+    "activity": {
+      "period": period,
+      "source": "analytics",
+      "spend": round(money(row.get("total_usage")), 6),
+      "requests": number(row.get("request_count")),
+      "tokens": number(row.get("tokens_total")),
+      "cacheHitRate": ratio(row.get("cache_hit_rate")),
+      "topApps": ranked_tokens(analytics_rows(apps), "app", 3),
+      "topKeys": ranked_tokens(analytics_rows(keys), "api_key_id", 3),
+      "needsManagementKey": False,
+    },
+  }
+
+
+def collect_activity(period: str, force: bool, limits_only: bool, stats: dict[str, Any]) -> dict[str, Any]:
+  if period not in VALID_PERIODS:
+    period = "1mo"
+  fallback = local_activity(stats, period)
+  cache_file = cache_root() / f"openrouter-activity-{period}.json"
+  max_age = 0 if force else (900 if limits_only else ACTIVITY_CACHE_SECONDS)
+  if max_age > 0:
+    cached = read_fresh_json(cache_file, float(max_age))
+    if cached is not None and isinstance(cached.get("activity"), dict):
+      return cached["activity"]
+
+  key = management_key()
+  if key == "":
+    return fallback
+
+  probe = probe_activity(key, period)
+  if probe.get("ok") and isinstance(probe.get("activity"), dict):
+    write_json(cache_file, {"activity": probe["activity"]})
+    return probe["activity"]
+
+  stale = read_fresh_json(cache_file, float("inf")) or {}
+  if isinstance(stale.get("activity"), dict):
+    return stale["activity"]
+  if probe.get("needsManagementKey"):
+    fallback["needsManagementKey"] = True
+  return fallback
+
+
 # -------------------------------------------------------------------- record
 
 
@@ -419,12 +598,14 @@ def main() -> int:
   parser = argparse.ArgumentParser()
   parser.add_argument("--force", action="store_true", help="rescan sessions and re-probe the account, ignoring caches")
   parser.add_argument("--limits-only", action="store_true", help="reuse any recent session scan; only the account probe must be fresh")
+  parser.add_argument("--period", choices=list(VALID_PERIODS), default="1mo", help="activity window for the Details section")
   parser.add_argument("--cache-seconds", type=float, default=20)
   args = parser.parse_args()
 
   scan_age = 0 if args.force else (900 if args.limits_only else args.cache_seconds)
   stats = cached_scan(scan_age)
   account = collect_account(args.force)
+  activity = collect_activity(args.period, args.force, args.limits_only, stats)
 
   record = {
     "schemaVersion": 1,
@@ -441,6 +622,7 @@ def main() -> int:
     "usageStatusText": account.get("usageStatusText") or "",
     "authHelpText": account.get("authHelpText") or "",
     "limits": account.get("limits") or [],
+    "activity": activity,
   }
   if account.get("balance"):
     record["balance"] = account["balance"]

@@ -2,10 +2,10 @@
   "schemaVersion": 1,
   "id": "ssobhani.openrouter-usage",
   "name": "OpenRouter Usage",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "author": "ssobhani",
   "license": "MIT",
-  "description": "OpenRouter credits, daily and per-model spend for pi/omp sessions in a native Omarchy bar panel.",
+  "description": "OpenRouter credits, daily and per-model spend, and a collapsible Details section for account activity in a native Omarchy bar panel.",
   "kinds": ["bar-widget"],
   "activation": "on-demand",
   "entryPoints": {
@@ -13,7 +13,7 @@
   },
   "barWidget": {
     "displayName": "OpenRouter Usage",
-    "description": "One bar icon and one panel: live prepaid balance, spend by day, and spend by model — rated in dollars, with token counts in the tooltips.",
+    "description": "One bar icon and one panel: live prepaid balance, spend by day, spend by model, and a collapsible Details section for spend, requests, tokens, cache hit rate, top apps, and top keys.",
     "category": "AI",
     "aliases": ["openrouter", "openrouter-usage"],
     "allowMultiple": false,
